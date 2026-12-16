@@ -1,0 +1,61 @@
+name: Publish APK release
+
+# The private Business-Dashboard repository builds and signs the ZamZam One APK
+# (.github/workflows/ims-app-release.yml there) and pushes it here as a tag
+# `apk-<run>` pointing at a one-file commit, with a deploy key that can write only
+# to this repository. This job turns that tag into the GitHub Release the app reads
+# (releases/latest, tag = versionCode), then deletes the transport tag.
+# A tag starting with "test-" becomes a pre-release, which releases/latest never
+# returns, so phones never see a test.
+
+on:
+  push:
+    tags: ['apk-*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Read what to publish
+        id: meta
+        run: |
+          set -euo pipefail
+          test -f app-release.apk || { echo "::error::app-release.apk missing"; exit 1; }
+          TAG="$(tr -d ' \r\n' < RELEASE_TAG)"
+          if [[ "$TAG" =~ ^[0-9]+$ ]]; then
+            LAST="$(gh release view --json tagName -q .tagName 2>/dev/null || echo 0)"
+            [[ "$LAST" =~ ^[0-9]+$ ]] || LAST=0
+            if [ "$TAG" -le "$LAST" ]; then echo "::error::version $TAG is not above the latest release $LAST"; exit 1; fi
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG" =~ ^test-[0-9A-Za-z-]+$ ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::bad release tag '$TAG'"; exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Create the release
+        run: |
+          set -euo pipefail
+          FLAGS=(--title "v${{ steps.meta.outputs.tag }}" --notes-file NOTES.md --target main)
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then FLAGS+=(--prerelease --title "${{ steps.meta.outputs.tag }}"); fi
+          gh release create "${{ steps.meta.outputs.tag }}" app-release.apk "${FLAGS[@]}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Remove the transport tag
+        if: always()
+        run: git push origin ":refs/tags/${GITHUB_REF_NAME}" || true
